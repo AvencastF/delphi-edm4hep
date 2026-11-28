@@ -33,6 +33,10 @@ extern "C" void bpilot_(float* btesla, float* bgevcm);
 // character length as a hidden trailing argument.
 extern "C" void dstqid_(char* tag, std::size_t len);
 
+// PXDST pilot record, COMMON /PXCHDR/ NWPILT, IUPILT(NWPXMA = 1024) (phdstxx.car:471-474); PHDST's IPILOT is
+// equivalenced to IUPILT (phdstxx.car:553-555). No header wrapper.
+extern "C" struct { int nwpilt; int iupilt[1024]; } pxchdr_;
+
 namespace ph = phdst;
 namespace sk = skelana;
 
@@ -43,6 +47,19 @@ std::string processingTag() {
   std::string tag(buf, sizeof(buf));
   tag.erase(tag.find_last_not_of(' ') + 1);
   return tag;
+}
+
+// Word +offset of a pilot blocklet, as PHDST addresses it: IPILOT(IPHPIC(name) + offset), where word +1 is the
+// blocklet's word count (LongDST Content v1.05, DELPHI 97-148 PROG-223; phdstxx.car:1117-1146, IPATAG = 18).
+// kPilotMissing when the blocklet is absent or shorter than the offset: a missing word must not read as 0, and -1 is a
+// physical value of some words (DANA +17: -1 = unknown time).
+constexpr int kPilotMissing = -999;
+int pilotWord(const char* blocklet, int offset) {
+  const int base = ph::IPHPIC(blocklet, 0);
+  if (base <= 0) return kPilotMissing;
+  const int count = pxchdr_.iupilt[base];           // IPILOT(base + 1)
+  if (offset > count || base + offset > 1024) return kPilotMissing;
+  return pxchdr_.iupilt[base + offset - 1];         // IPILOT(base + offset)
 }
 
 // Refuse the event, naming it. A writer that throws aborts the job through the
@@ -112,6 +129,19 @@ void EventWriter::emit() {
   // more than a factor of two; check BeamSpotErrorCode and the energy itself
   // before relying on it.
   stored("ECMS", sk::ECMAS);
+
+  // Event classification words that define DELANA's output streams (2026-11-28). The leptonic stream lolept9x is
+  // DELANA's 'LEP' stream (delana43.car EXUSRD, real data only): not a cosmic run and (DANA +18 bit 2 leptonic Z or
+  // bit 3 ambiguous, or DPHA +11 team 1, 2 or 3). Simulation writes every event but stores the same words, so the
+  // filter can be applied to MC from these (ZtautauLEP artifacts/lolept-filter-study-20261128). Bits are CERNLIB
+  // JBIT numbering (bit 1 = least significant). -999: blocklet absent or too short (see pilotDanaPresent and
+  // pilotDphaPresent).
+  stored("delanaTagWord",    pilotWord("DANA", 18));
+  stored("delanaOdTimeFlag", pilotWord("DANA", 17));
+  stored("dphaEventType",    pilotWord("DPHA", 4));
+  stored("teamTagWord",      pilotWord("DPHA", 11));
+  stored("pilotDanaPresent", ph::IPHPIC("DANA", 0) > 0 ? 1 : 0);
+  stored("pilotDphaPresent", ph::IPHPIC("DPHA", 0) > 0 ? 1 : 0);
 
   // Per-event solenoid field and the curvature-to-momentum factor, both from
   // the pilot record. pT [GeV/c] = BFieldGevPerCm / |omega_DELPHI [1/cm]|.

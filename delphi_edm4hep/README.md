@@ -249,6 +249,14 @@ Per-event scalars stored as podio Frame parameters:
   so is that of a recovered neutral (`VecpStatus` 2), whose charged-or-neutral
   classification depended on the same cut.
   A zero position with status 0 still aborts: it can indicate an unopened database.
+- Event classification (pilot record, 2026-11-28): `delanaTagWord` (DANA word +18, DELANA tagging bits: 1 hadronic
+  Z, 2 leptonic Z, 3 ambiguous Z, 4 cosmic or beam gas, ...), `delanaOdTimeFlag` (DANA +17: -1 unknown, 0 in time,
+  1 cosmic), `dphaEventType` (DPHA +4, event-type bits), `teamTagWord` (DPHA +11, bit n = tagged by team n), and the
+  presence flags `pilotDanaPresent`, `pilotDphaPresent`. A missing blocklet or word is -999 (never 0; -1 is a
+  physical value of `delanaOdTimeFlag`). These define
+  DELANA's output streams: the leptonic stream (lolept) keeps non-cosmic-run events with DANA bit 2 or 3, or team
+  1, 2 or 3; simulation writes every event but stores the same words, so the stream selection can be applied to MC.
+  Reference: LongDST Content v1.05 (DELPHI 97-148 PROG-223); delana43.car EXUSRD/EXSCAN.
 - Magnetic field: `BField` (Tesla) and `BFieldGevPerCm` (the
   curvature-to-momentum conversion factor).
 

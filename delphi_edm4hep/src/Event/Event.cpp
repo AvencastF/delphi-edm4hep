@@ -10,6 +10,7 @@
 // than from the DST at all.
 
 #include "delphi_edm4hep/Event/Event.h"
+#include "delphi_edm4hep/internal/BeamSpotStatus.h"
 
 #include "phdst/functions.hpp"  // IPHPIC
 #include "phdst/phciii.hpp"
@@ -19,6 +20,7 @@
 #include "skelana/pscevt.hpp"
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -30,6 +32,10 @@ extern "C" void bpilot_(float* btesla, float* bgevcm);
 // year, DELANA processing letter, short/mini DST number. gfortran passes the
 // character length as a hidden trailing argument.
 extern "C" void dstqid_(char* tag, std::size_t len);
+
+// PXDST pilot record, COMMON /PXCHDR/ NWPILT, IUPILT(NWPXMA = 1024) (phdstxx.car:471-474); PHDST's IPILOT is
+// equivalenced to IUPILT (phdstxx.car:553-555). No header wrapper.
+extern "C" struct { int nwpilt; int iupilt[1024]; } pxchdr_;
 
 namespace ph = phdst;
 namespace sk = skelana;
@@ -43,6 +49,19 @@ std::string processingTag() {
   return tag;
 }
 
+// Word +offset of a pilot blocklet, as PHDST addresses it: IPILOT(IPHPIC(name) + offset), where word +1 is the
+// blocklet's word count (LongDST Content v1.05, DELPHI 97-148 PROG-223; phdstxx.car:1117-1146, IPATAG = 18).
+// kPilotMissing when the blocklet is absent or shorter than the offset: a missing word must not read as 0, and -1 is a
+// physical value of some words (DANA +17: -1 = unknown time).
+constexpr int kPilotMissing = -999;
+int pilotWord(const char* blocklet, int offset) {
+  const int base = ph::IPHPIC(blocklet, 0);
+  if (base <= 0) return kPilotMissing;
+  const int count = pxchdr_.iupilt[base];           // IPILOT(base + 1)
+  if (offset > count || base + offset > 1024) return kPilotMissing;
+  return pxchdr_.iupilt[base + offset - 1];         // IPILOT(base + offset)
+}
+
 // Refuse the event, naming it. A writer that throws aborts the job through the
 // harness's callback guard, which marks the partial output unpublishable.
 [[noreturn]] void refuse(const std::string& what) {
@@ -50,9 +69,9 @@ std::string processingTag() {
                            + ", event " + std::to_string(ph::IIIEVT) + ')');
 }
 
-// The beam energy and the beam spot each have a failure mode SKELANA does not
-// report: it substitutes a value and carries on, and the substitute reaches the
-// output looking like a measurement.
+// The beam energy has a failure mode SKELANA does not report: it substitutes a
+// value and carries on, and the substitute reaches the output looking like a
+// measurement. (The beam spot's is handled in internal/BeamSpotStatus.h.)
 void checkEventIsUsable() {
   // Without the DANA pilot blocklet the centre-of-mass energy is not read but
   // set to 91.250 GeV (skelana.car:2743-2748). That substitution cannot be
@@ -72,7 +91,9 @@ void checkEventIsUsable() {
   // VDBSPT returns without setting IERRBS when it cannot open the
   // per-processing .DB file (vdbeam.car:1167-1171), leaving the position at the
   // origin with no error raised, so BeamSpotErrorCode alone cannot be trusted.
-  if (sk::XYZBS(1) == 0.f && sk::XYZBS(2) == 0.f && sk::XYZBS(3) == 0.f) {
+  // A reported lookup failure is missing data, not a corrupt event.
+  if (sk::IERRBS == 0 && sk::XYZBS(1) == 0.f &&
+      sk::XYZBS(2) == 0.f && sk::XYZBS(3) == 0.f) {
     refuse("beam spot is exactly (0,0,0); the per-processing .DB lookup did "
            "not produce a position");
   }
@@ -109,6 +130,19 @@ void EventWriter::emit() {
   // before relying on it.
   stored("ECMS", sk::ECMAS);
 
+  // Event classification words that define DELANA's output streams (2026-11-28). The leptonic stream lolept9x is
+  // DELANA's 'LEP' stream (delana43.car EXUSRD, real data only): not a cosmic run and (DANA +18 bit 2 leptonic Z or
+  // bit 3 ambiguous, or DPHA +11 team 1, 2 or 3). Simulation writes every event but stores the same words, so the
+  // filter can be applied to MC from these (ZtautauLEP artifacts/lolept-filter-study-20261128). Bits are CERNLIB
+  // JBIT numbering (bit 1 = least significant). -999: blocklet absent or too short (see pilotDanaPresent and
+  // pilotDphaPresent).
+  stored("delanaTagWord",    pilotWord("DANA", 18));
+  stored("delanaOdTimeFlag", pilotWord("DANA", 17));
+  stored("dphaEventType",    pilotWord("DPHA", 4));
+  stored("teamTagWord",      pilotWord("DPHA", 11));
+  stored("pilotDanaPresent", ph::IPHPIC("DANA", 0) > 0 ? 1 : 0);
+  stored("pilotDphaPresent", ph::IPHPIC("DPHA", 0) > 0 ? 1 : 0);
+
   // Per-event solenoid field and the curvature-to-momentum factor, both from
   // the pilot record. pT [GeV/c] = BFieldGevPerCm / |omega_DELPHI [1/cm]|.
   float btesla = 0.f, bgevcm = 0.f;
@@ -134,13 +168,19 @@ void EventWriter::emit() {
   // the DSTQID tag and looked up per run and cartridge — not from the DST.
   // For simulation it is instead the generated interaction point plus a
   // Gaussian smear, so it follows the event rather than describing a beam.
+  // Position and widths are NaN unless the lookup found this run-file's own
+  // entry (BeamSpotErrorCode 0): the preceding-entry fallback (1) is another
+  // run's beam spot. Upstream writes it for code 1 (beamspot::positionUsable).
   auto beamspot = parameters("EVT", Provenance::Derived);
-  beamspot("BeamSpotX",      sk::XYZBS(1) * kCm2Mm);
-  beamspot("BeamSpotY",      sk::XYZBS(2) * kCm2Mm);
-  beamspot("BeamSpotZ",      sk::XYZBS(3) * kCm2Mm);
-  beamspot("BeamSpotSigmaX", sk::DXYZBS(1) * kCm2Mm);
-  beamspot("BeamSpotSigmaY", sk::DXYZBS(2) * kCm2Mm);
-  beamspot("BeamSpotSigmaZ", sk::DXYZBS(3) * kCm2Mm);
+  const auto measured = [](float value) {
+    return sk::IERRBS == 0 ? value : std::numeric_limits<float>::quiet_NaN();
+  };
+  beamspot("BeamSpotX",      measured(sk::XYZBS(1) * kCm2Mm));
+  beamspot("BeamSpotY",      measured(sk::XYZBS(2) * kCm2Mm));
+  beamspot("BeamSpotZ",      measured(sk::XYZBS(3) * kCm2Mm));
+  beamspot("BeamSpotSigmaX", measured(sk::DXYZBS(1) * kCm2Mm));
+  beamspot("BeamSpotSigmaY", measured(sk::DXYZBS(2) * kCm2Mm));
+  beamspot("BeamSpotSigmaZ", measured(sk::DXYZBS(3) * kCm2Mm));
   beamspot("BeamSpotErrorCode", sk::IERRBS);
 }
 

@@ -103,24 +103,14 @@ takes a pre-built PDL file, such as one produced by `fatfind`, and copies it
 to `PDLINPUT` verbatim. These two options are mutually exclusive with the
 positional `<input.sdst>` argument.
 
-### Tests
+### Output integrity
 
 ```sh
-ctest --test-dir build              # everything
-ctest --test-dir build -R cli_sdst  # a subset, by name regex
+python3 scripts/production/align_audit.py out_final.edm4hep.root
 ```
 
-Two kinds of test:
-
-- **CLI argument-contract checks** — the passes and checker must reject missing
-  or invalid arguments. These need no data files.
-- **`tests/align_audit.py`** — audits a converted EDM4hep file for the
-  regression class where a UserData array is labelled parallel to the wrong
-  collection, or a relation (e.g. RecDqdx → Track) is left unset. It is a
-  skipped (exit 77) unless `DELPHI_EDM4HEP_SAMPLE` points at a converted file:
-  ```sh
-  DELPHI_EDM4HEP_SAMPLE=out_final.edm4hep.root ctest --test-dir build -R alignment_audit
-  ```
+The production wrapper runs this alignment audit automatically. Test suites
+and historical validation reports are archived outside the active repository.
 
 ---
 
@@ -205,8 +195,9 @@ How each EDM4hep datatype is populated (units: mm, GeV, ns, rad throughout):
   DELPHI track-fit values. Charge and momentum are **not** on the Track — they
   are on the associated ReconstructedParticle.
 - **ReconstructedParticle** — `momentum` (px,py,pz), `energy`, `mass` (GeV);
-  `charge` in units of e (0 when the DELPHI charge code is "undefined");
-  `tracks` / `clusters` / `particleIDs` relations.
+  `charge` in units of e (`NaN` when the DELPHI charge code is "undefined",
+  i.e. charged with unknown sign); `tracks` / `clusters` / `particleIDs`
+  relations.
 - **Vertex** — `position` (mm); `covMatrix` is the 6-element lower triangle
   `(XX, XY, YY, XZ, YZ, ZZ)` in mm²; `chi2`, `ndf`; `primary` flag;
   `algorithmType`. The meaning of `particles` is collection-specific and is
@@ -225,7 +216,8 @@ How each EDM4hep datatype is populated (units: mm, GeV, ns, rad throughout):
 - **TrackerHit3D** — `position` (mm), `cellID`, `type`, `eDep`.
 - **CalorimeterHit** — `energy`, `position` (mm), `type`, `cellID`, `time` (ns).
 - **MCParticle** — `PDG`, `generatorStatus`, `momentum`/`mass` (GeV),
-  `vertex` (production point, mm), `charge`, `parents`/`daughters`.
+  `vertex` (production point, mm), `endpoint` (decay point, mm), `time`
+  (NaN: not in the record), `charge`, `parents`/`daughters`.
 - **RecoMCParticleLink** — `from` (ReconstructedParticle) → `to` (MCParticle),
   with a `weight`.
 - **UserDataCollection&lt;T&gt;** — a flat array stored parallel (index-aligned)
@@ -248,7 +240,23 @@ Per-event scalars stored as podio Frame parameters:
 - Energies (GeV): `ECMS` (centre-of-mass), `EChargedTotal`, `ENeutralEM`,
   `ENeutralHad`.
 - Beam spot: `BeamSpotX/Y/Z` and `BeamSpotSigmaX/Y/Z` (mm),
-  `BeamSpotErrorCode` (0 if the beamspot bank is valid).
+  `BeamSpotErrorCode` (0 for a valid lookup, 1 for an approximate preceding-run
+  fallback, 2 for a failed lookup). Nonzero status preserves the event but writes
+  NaN beam-spot coordinates/uncertainties and `QTRAC_Tracks_d0BS`, an empty
+  `BSP_BeamSpot`, and invalid/empty recalculated AABTAG output. Stored DST
+  content remains available. Charged-particle `SelectionFlag` is -1 (unknown)
+  when SKELANA had to use the unavailable beam spot instead of a usable PV;
+  so is that of a recovered neutral (`VecpStatus` 2), whose charged-or-neutral
+  classification depended on the same cut.
+  A zero position with status 0 still aborts: it can indicate an unopened database.
+- Event classification (pilot record, 2026-11-28): `delanaTagWord` (DANA word +18, DELANA tagging bits: 1 hadronic
+  Z, 2 leptonic Z, 3 ambiguous Z, 4 cosmic or beam gas, ...), `delanaOdTimeFlag` (DANA +17: -1 unknown, 0 in time,
+  1 cosmic), `dphaEventType` (DPHA +4, event-type bits), `teamTagWord` (DPHA +11, bit n = tagged by team n), and the
+  presence flags `pilotDanaPresent`, `pilotDphaPresent`. A missing blocklet or word is -999 (never 0; -1 is a
+  physical value of `delanaOdTimeFlag`). These define
+  DELANA's output streams: the leptonic stream (lolept) keeps non-cosmic-run events with DANA bit 2 or 3, or team
+  1, 2 or 3; simulation writes every event but stores the same words, so the stream selection can be applied to MC.
+  Reference: LongDST Content v1.05 (DELPHI 97-148 PROG-223); delana43.car EXUSRD/EXSCAN.
 - Magnetic field: `BField` (Tesla) and `BFieldGevPerCm` (the
   curvature-to-momentum conversion factor).
 
@@ -284,20 +292,65 @@ count beside a table-3 per-track flag.
 
 To apply a different table yourself, the inputs are all in the output:
 momentum and the impact parameters, plus `sDST_MAIN_Particles_TrackLength`
-(the only cut quantity with no other route) and
+(no other route), `sDST_QTRAC_Tracks_EnergyError`
+(the error SKELANA's Δp/p cut read: PA.MAIN word 19, or the refit's error for
+a refitted track) and
 `sDST_MAIN_Particles_ReconstructionCode` (the word SKELANA reads to reject
-VD-only and ID+VD-without-z tracks).
+VD-only and ID+VD-without-z tracks). Which of its cuts a particle failed is
+in `sDST_VECP_Particles_SelectionWord`.
 
 ### 2.2 Pass-1 collections (`sDST_*`, `xsDST_*`, `lDST_*`)
 
 **Truth**
 
 - `sDST_LUJ_GenParticles` (MCParticle) — the generator (LUND/JETSET) event
-  record: `PDG`, `generatorStatus`, momentum/mass (GeV), production vertex
-  (mm), charge, and parent links.
+  record as SKELANA `PSFLUJ` (fullDST) / `PSHLUJ` (shortDST) reads it from the
+  DELSIM SH/ST/PV structure: `PDG`, `generatorStatus`, momentum/mass (GeV),
+  charge, parent/daughter links, and the **DELSIM** vertices. `vertex` and
+  `endpoint` are in mm in the DELSIM (= reconstruction) frame, the primary at
+  the simulated beam spot. They are the vertices DELSIM tracked, not the
+  generator's: in 1992 (DELSIM v92e, no `LUDECV`) DELSIM re-draws every decay
+  length, 1993–95 copy the generator's. `time` is NaN (SKELANA reads none).
+  - Units: the PV words are cm (`PSFLUJ` copies `Q(LPV+5..7)` unconverted;
+    DELPHI's `SPATAU` divides their differences by c in cm/ps); the converter
+    multiplies by 10. Before `fix/truth-vertex-units-20261112` the cm values
+    were published as mm plus a per-event mm shift, so vertex differences were
+    10× too small.
+  - Only an entry whose SH has an ST bank has a vertex of its own. DELSIM
+    gives an ST to final-state particles and to the generator-decayed
+    particles it treats as decays with a flight (`SXSHST`/`SXSDK`: τ, B, D,
+    …); the others (the Z, quarks and gluons, ρ, ω, η, K*, documentation
+    lines, and part of the π⁰: about a quarter of those from τ decay in the
+    2026-11-12 test samples) have none, and DELSIM starts their daughters at
+    the decay vertex of the nearest ancestor with an ST, or at the primary. The converter publishes exactly that placement and says
+    which rule applied:
+- `sDST_LUJ_GenParticles_VertexStatus` (UserData&lt;int32&gt;) — parallel to
+  `sDST_LUJ_GenParticles`.
+
+  | Value | `vertex` |
+  |---|---|
+  | 0 | its own DELSIM vertex (SH → ST → PV), ×10 |
+  | 1 | no ST: the decay vertex of its nearest ancestor with an ST (e.g. a π⁰ from τ decay sits at the τ decay vertex), or the primary when no ancestor has one |
+  | 2 | no ST and no mother: the simulated primary vertex |
+  | 3 | not determined: NaN |
+
+- `sDST_LUJ_GenParticles_EndpointStatus` (UserData&lt;int32&gt;) — parallel to
+  `sDST_LUJ_GenParticles`.
+
+  | Value | `endpoint` |
+  |---|---|
+  | 0 | the DELSIM decay vertex: where its descendants with an ST start, whose nearest ancestor with an ST it is (through daughters without an ST, so a τ → π⁰ ν decay has an endpoint) |
+  | 1 | no ST: decays where it is produced (`endpoint` = `vertex`) |
+  | 2 | no daughters in the record: NaN (DELSIM's own later decays and interactions, e.g. K⁰S, Λ, are not in this record) |
+  | 3 | daughters, but no descendant with an ST or descendants at different vertices: NaN |
+
 - `sDST_TBL_RecoToGen` (RecoMCParticleLink) — exact reconstructed→generated
   correspondence from the DELPHI association tables (not a geometric match);
   `from` = `sDST_MAIN_Particles`, `to` = `sDST_LUJ_GenParticles`.
+  Upstream's `STSH_MCParticles` / `TBL_RecoToMC` (generator record plus
+  DELSIM-created particles, upstream commit 1beb7fc) is not adopted on this
+  branch: the published names and the vertex/endpoint status arrays above are
+  kept.
 
 **Tracks & particles**
 
@@ -305,8 +358,11 @@ VD-only and ID+VD-without-z tracks).
   particle. An `AtIP` TrackState carries the perigee helix
   (`D0` = −ε with DELPHI→EDM4hep sign flip, `Z0`, `phi`, `omega`, `tanLambda`)
   with the 5×5 covariance obtained by inverting the DELPHI weight matrix and
-  rotating into helix parameters. `chi2`/`ndf` are the with-VD fit when
-  available, else the without-VD fit. `tracks` and `trackerHits` link to the
+  rotating into helix parameters. If the DELPHI weight matrix is singular the
+  5×5 helix block of the covariance is NaN (never zero, which would claim a
+  perfect measurement). `chi2`/`ndf` are the with-VD fit when available, else
+  the without-VD fit; when neither PA.MAIN fit word is usable `ndf = 0` and
+  `chi2` is NaN. `tracks` and `trackerHits` link to the
   track elements from the same PA; further TrackStates carry the
   extrapolations below.
 
@@ -327,14 +383,148 @@ VD-only and ID+VD-without-z tracks).
   > has an associated MU signal. Elsewhere it is zero.
 - `sDST_QTRAC_Tracks_d0PV`, `sDST_QTRAC_Tracks_z0PV`, `sDST_QTRAC_Tracks_d0BS` (UserData&lt;float&gt;) —
   impact parameters of each track w.r.t. the primary vertex (`d0PV`, `z0PV`)
-  and the beam spot (`d0BS`), mm; parallel to `sDST_TRAC_Tracks` (charged
-  only — neutrals have no entry), NaN when no PV/BS-corrected value is
-  available for that track.
+  and the beam spot (`d0BS`), mm, DELPHI sign; parallel to `sDST_TRAC_Tracks`
+  (charged only — neutrals have no entry). SKELANA fills them in data and MC.
+  NaN when the track has no own VECP row, when SKELANA left its −999 cm
+  sentinel (no usable primary vertex, `KVTX(16,1) > 0`, or no TBDCAE result),
+  and for `d0BS` when `BeamSpotErrorCode ≠ 0`. An exact 0 is a stored value.
+- `sDST_QTRAC_Tracks_Perigee*` (UserData&lt;float&gt;, 20 arrays) — SKELANA's
+  track parameters `QTRAC(4..23)`, raw, parallel to `sDST_TRAC_Tracks`.
+  Layout of PA.TRAC words 2..21, DELPHI units and signs, no conversion:
+  `PerigeeD0` (cm, DELPHI sign — the `AtIP` `D0` is −10× this), `PerigeeZ0`
+  (cm), `PerigeeTheta` (rad), `PerigeePhi` (rad), `PerigeeInvR` (1/R, 1/cm,
+  signed geometrically, opposite to the charge: the `AtIP` `omega` is −this / 10), then the weight matrix (inverse
+  covariance) of those five in that order, `PerigeeWeightIJ` = element
+  (I, J), I ≥ J, in the matching inverse units. SKELANA copies PA.TRAC into
+  these words (`PSHTRA`), so they equal the `AtIP` state's source unless
+  SKELANA's primary-vertex-constrained refit (`PSHCTRECPBS`) replaced them.
+  With this converter's flags the refit is tried on VD-only tracks with z
+  (reconstruction code 75), on FCA+FCB-only tracks, and on tracks failing the
+  "excessive momentum" cut; it is kept only when the fit converges and passes
+  SKELANA's momentum and Δp/p checks. A kept refit also replaced the VECP
+  4-vector, `VECP(7)` and `QTRAC_Tracks_d0PV/z0PV/d0BS`. NaN without an own
+  VECP row (`VecpStatus` 1 or 3).
+- `sDST_QTRAC_Tracks_PerigeeRefitted` (UserData&lt;int32&gt;) — 1 when the
+  `Perigee*` words differ bit for bit from the track's PA.TRAC words, which in
+  SKELANA only the refit does; 0 when they are identical; −1 without an own
+  VECP row. Parallel to `sDST_TRAC_Tracks`. A refit that reproduced its input
+  exactly would read 0. SKELANA keeps no record of the refit itself: the
+  `SelectionWord` recovery bit 21 covers only the excessive-momentum path.
+- `sDST_QTRAC_Tracks_FitQuality` (UserData&lt;float&gt;) — `QTRAC(28)`, raw,
+  parallel to `sDST_TRAC_Tracks`; NaN without an own VECP row. **Two
+  meanings, told apart by `PerigeeRefitted`.** Not refitted (0): PA.MAIN
+  word 16, the χ² of the fit without VD (`PSHTRA`), which is the
+  `sDST_TRAC_Tracks` `chi2` whenever that comes from the without-VD fit
+  (the track `chi2` prefers the with-VD fit, words 26/27). Refitted (1): the
+  `PCHI` of SKELANA's vertex-constrained refit (`CONFPV`), which is the χ²
+  **probability** `PROB(χ², ndf)`, at least 0.01 because `CONFPV` rejects
+  fits below that — not a χ².
+- `sDST_QTRAC_Tracks_EnergyError` (UserData&lt;float&gt;) — `QTRAC(41)`, GeV,
+  raw, parallel to `sDST_TRAC_Tracks`; NaN without an own VECP row. Not
+  refitted: PA.MAIN word 19, so equal to the owning particle's
+  `sDST_MAIN_Particles_EnergyError`. Refitted: the momentum error `PERR`
+  that `PSHCTRECPBS` computes from the refit's covariance. SKELANA's Δp/p
+  cut reads this word; for an excessive-momentum refit (bit 21) it read it
+  before the refit replaced it.
 - `sDST_VECP_Particles_SelectionFlag` (UserData&lt;int32&gt;) — raw per-particle DELPHI lock/status
-  mask; bit 1 marks track-selection failure and bit 32 multi-vertex/REMCLU
-  locking. Other bits are preserved without reinterpretation. −1 marks a
-  particle with no VECP match; neutrals carry a real verdict, since they go
-  through selection too. Parallel to `sDST_MAIN_Particles`.
+  mask (`LVLOCK`); bit 1 marks track-selection failure and bit 32 multi-vertex/REMCLU
+  locking. Other bits are preserved without reinterpretation. It has one
+  meaning: SKELANA's verdict, or −1 when no usable verdict exists. The reason
+  for a −1 is in `sDST_MAIN_Particles_VecpStatus`: no own VECP row (status 1
+  or 3), or a verdict that relied on an unavailable beam spot (status 0 or 2,
+  `sDST_EVT_BeamSpotErrorCode ≠ 0`). Neutrals carry a real verdict, since they
+  go through selection too. Parallel to `sDST_MAIN_Particles`.
+- `sDST_VECP_Particles_SelectionWord` (UserData&lt;int32&gt;) — SKELANA's
+  per-row selection word `LVSELE` (common `TRKINF`), raw, from which it sets
+  `LVLOCK` bits 1 and 32. Parallel to `sDST_MAIN_Particles`; −1 without an
+  own VECP row (`VecpStatus` 1 or 3, as `SelectionFlag`; no real word has
+  every bit set). Unlike `SelectionFlag` it is not masked when the beam spot
+  was unavailable; the impact-parameter bits were then computed against it.
+  Bits (DELPHI numbering, bit 1 = least significant), from the `PSHORTSEL`
+  header and the code that fills them:
+
+  | Bit | Meaning |
+  |---|---|
+  | 1 | rejected by the selection (copied to `SelectionFlag` bit 1) |
+  | 2–11 | which cuts failed: charged row (`PSHSCT`): 2 no MAIN module, 3 momentum below minimum, 4 track length, 5 \|cos θ\|, 6 r-φ impact, 7 z impact, 8 excessive momentum, 9 Δp/p, 10 VD-only (or VFT-only), 11 ID+VD without z (DST version < 107 only). Neutral row (`PSHSNT`): 2 no MAIN module, 3 \|cos θ\|, 4 HPC, 5 FEMC, 6 HCAL energy or noise, 7 STIC energy or off-momentum veto; 8–11 never set. |
+  | 20 | recovered as a neutral from calorimeter deposits (only on `VecpStatus` 2) |
+  | 21 | accepted after the beam-spot-constrained refit of an excessive-momentum track |
+  | 22 | accepted after the mammoth momentum recovery |
+  | 30, 31 | REMCLU cluster / PA in a REMCLU cluster (REMCLU is off here, so 0) |
+  | 32 | track from a locked vertex (multivertex handling, `IFLVEC = 22`; copied to `SelectionFlag` bit 32) |
+
+  Bits 12–19 and 23–29 are reserved by SKELANA. A track accepted by
+  recovery (21, 22) keeps the failure bits that sent it there, with bit 1
+  clear. A recovered neutral (`VecpStatus` 2) carries bit 20 and, in bits
+  2–7, the neutral-cut bits of its calorimeter deposits (`PSHCTRECCAL`
+  copies `INTFAIL`, although the `PSHORTSEL` header says the charged bits);
+  why its charged track failed is not kept by SKELANA.
+
+  **Converter-side correction of a SKELANA ordering bug (recovered
+  neutrals only).** `PSHCTRECCAL` stores the k-th recovery's word in the
+  work slot `LVSELE(LVWORK+k)` (and its `LVLOCK` bit 32 in
+  `LVLOCK(LVWORK+k)`), `LVWORK = 2*MTRACK`. With this converter's
+  `IFLODR = 1`, `PSHORTTRK` re-enters the recovered tracks only after the
+  neutral pass, slot k as VECP row `NVECP−INREC+k`, and `PSHCHREC` then
+  copies `LVSELE(LVWORK+INREC)` / `LVLOCK(LVWORK+INREC)` — the *last*
+  recovery's — into every one of them (`skelana.car`, `PSHCHREC`:
+  `LVSELE(I)=LVSELE(LVWORK+INREC)`, `LVLOCK(I)=LVLOCK(LVWORK+INREC)`;
+  re-entry loop in `PSHORTTRK` after `IF (IFLODR.EQ.1.AND.ICNTYPE.LT.2)
+  GOTO 11`). With `IFLODR = 0` the copy follows each recovery and is
+  correct. The converter therefore publishes, for a `VecpStatus` 2 entry,
+  its own recovery's work word in `SelectionWord` and, in `SelectionFlag`,
+  the `LVLOCK` SKELANA's final loop would have built from it (work
+  `LVLOCK` plus the word's bits 1 and 32; the beam-spot −1 still applies),
+  so `SelectionFlag = SelectionWord & (bit 1 | bit 32)` holds on every row.
+  **With a single recovered neutral in the event nothing changes** (k =
+  INREC). Where an event has several, the library's value of each is the
+  word of the event's last `VecpStatus` 2 entry (recoveries happen in MAIN
+  order), so it remains visible. The converter checks that the recovered
+  rows are exactly the last `INREC` VECP rows; if not, it writes −1 to
+  both arrays for that event's recovered neutrals and warns (never seen).
+  `align_audit.py` and `audit_root.py` count the corrected rows.
+- `sDST_MAIN_Particles_VecpStatus` (UserData&lt;int32&gt;) — how the entry
+  relates to SKELANA's VECP particle list. Parallel to `sDST_MAIN_Particles`.
+
+  | Value | Name | Entry | 4-momentum, mass | `SelectionFlag` |
+  |---|---|---|---|---|
+  | 0 | own row | a PA with its own VECP row (charged or neutral) | from that row | `LVLOCK` (−1 only for the beam-spot case) |
+  | 1 | recovered source | charged PA whose charged row SKELANA removed and re-entered as a neutral (calorimeter recovery, `PSHCTRECCAL`/`PSHCHREC`) | NaN | −1 |
+  | 2 | recovered neutral | that neutral: `charge = 0`, massless, energy = the sum of the PA's HPC, EMF, HCAL and STIC energies passing the neutral cuts, direction of the first such shower (beam-spot corrected) | from the recovered row | `LVLOCK` of its own recovery (converter-corrected, see `SelectionWord`) |
+  | 3 | no row | charged PA with no VECP row at all | NaN | −1 |
+
+  A status-2 entry directly follows its status-1 source, and its `particles`
+  relation holds exactly that source. The source keeps the track and every
+  PA-keyed record (TRAX states, track elements, ELTR, the PA-level PID
+  extras, the PV outgoing-particle assignment); having no charged VECP row,
+  it has no VECP-keyed PID rows (dE/dx, MUID, ELID, HAID). The recovered
+  neutral owns the PA's EMNC/HCNC/HCAL showers and the records keyed by its
+  VECP row (STIC shower, π⁰ fit, any `TBL_RecoToGen` link). Each shower is attached to exactly one
+  particle, and only the recovered neutral carries a finite 4-vector, so
+  summing finite MAIN 4-vectors counts the recovered energy once. Its PA
+  words (`ReconstructionCode`, `DetectorMask`, `TrackLength`) repeat those of
+  the source PA; so do `ChargeCode`, `IdentificationWord`, `MassCode` and
+  `EnergyError`. Its `SelectionWord` and `SelectionFlag` are those of its
+  own recovery (see `SelectionWord` for the correction of SKELANA's copy).
+
+  > Earlier revisions (up to `d09cd51`) wrote 0 for the 4-momentum of status
+  > 1 and 3 entries, did not emit the recovered neutral, and attached the
+  > showers to the source.
+- `sDST_MAIN_Particles_ChargeCode` (UserData&lt;int32&gt;) — the PA.MAIN charge
+  code as stored (word 8): 0 neutral, 1 positive, 2 negative, 3 undefined.
+  Parallel to `sDST_MAIN_Particles`. It is a PA word, so a recovered neutral
+  (`VecpStatus` 2) repeats the code of its charged source. `charge` of
+  `sDST_MAIN_Particles` is derived from it (+1, −1, 0, NaN for 3).
+- `sDST_VECP_Particles_Charge` (UserData&lt;float&gt;) — `VECP(7)`, the charge
+  SKELANA stored in the entry's own VECP row, unchanged. Parallel to
+  `sDST_MAIN_Particles`. NaN where the entry has no VECP row of its own kind:
+  `VecpStatus` 1 and 3 (a charged PA without a charged row). A status-2
+  entry carries its neutral row's value, 0. SKELANA's `PSHVEC` writes +1/−1
+  for charge code 1/2, 0 for a neutral and 999 for any other charged code; its
+  beam-spot track refit (`PSHCTRECPBS`) rewrites the word from the charge
+  code of the refitted PA.MAIN copy (2 → −1). Values are published as
+  stored, with no reinterpretation: a code-3 track keeps `charge` NaN and
+  these two arrays let the analysis choose its own reading.
 - `sDST_MAIN_Particles_ReconstructionCode` (UserData&lt;int32&gt;) — raw PXPHOT code,
   parallel to `sDST_MAIN_Particles`.
 
@@ -347,13 +537,38 @@ VD-only and ID+VD-without-z tracks).
   > from 97E2 and 98C2 but common either side. DELPHI changed convention part
   > way through, keyed on `sDST_EVT_dstProcessingTag` (new from `96`) — use
   > that, not `sDST_EVT_dstVersion`, to decide how to read the code.
-- `sDST_MAIN_Particles_TrackLength` (UserData&lt;float&gt;) — track length in cm, parallel
-  to `sDST_MAIN_Particles`.
+- `sDST_MAIN_Particles_IdentificationWord` (UserData&lt;int32&gt;) — the
+  whole PA word `IQ(LPA+3)`, raw, parallel to `sDST_MAIN_Particles`;
+  `ReconstructionCode` is its bits 19–25 (DELPHI numbering, bit 1 = least
+  significant). What SKELANA reads from the other bits: 1–5 muon
+  identification (copied to `KMUID(1)`), 7–9 electron tag and 10–12 electron
+  veto (`KELID(1)`, `KELID(2)`), 13–15 and 16–18 the RICH kaon and proton
+  signatures plus one (`KHAID(4)`, `KHAID(5)`); bits 26–28 are compared with
+  the PA number by the REMCLU code. Bit 6 and bits 29–32 are not read by
+  SKELANA; their meaning is not documented here.
+- `sDST_MAIN_Particles_MassCode` (UserData&lt;int32&gt;) — PA.MAIN word 10,
+  the code SKELANA copies into `VECP(8)`, rounded to int (it is stored as an
+  integral real). Parallel to `sDST_MAIN_Particles`. SKELANA's only reading is
+  in `PSHEVT`: a neutral with 21 or 47 counts as electromagnetic energy, any
+  other nonzero value as hadronic. No other value is documented; `PDG` is not
+  set from it.
+- `sDST_MAIN_Particles_EnergyError` (UserData&lt;float&gt;) — PA.MAIN word
+  19, GeV, as stored. SKELANA uses it as the energy (momentum) error in its
+  Δp/p cut and copies it to `QTRAC(41)` (`sDST_QTRAC_Tracks_EnergyError`);
+  a refit replaces `QTRAC(41)` but not this word. SKELANA defines no unset value for it, so none is mapped.
+- `sDST_MAIN_Particles_TrackLength` (UserData&lt;float&gt;) — track length in cm
+  (PA.MAIN word 9, as stored), parallel to `sDST_MAIN_Particles`.
 - `sDST_MAIN_Particles_DetectorMask` (UserData&lt;int32&gt;) — which subdetectors were used
   in this particle's reconstruction, a raw bit mask parallel to
   `sDST_MAIN_Particles`. Bits: 2 primary vertex in fit, 4 VD, 5 ID, 6 TPC,
   7 RIB, 9 OD, 10 HPC, 14 HAB, 15 MUB, 19 STIC, 21 FCA, 22 RIF, 23 HAF,
   26 FCB, 27 EMF, 31 MUF.
+
+  > **Bit numbers are DELPHI's, counted from 1** — so bit 6 (TPC) is
+  > `value & (1 << 5)`, not `1 << 6`. Using the number directly as a C shift
+  > selects the neighbouring detector, which returns a wrong but entirely
+  > believable answer rather than an error. Named masks in
+  > `Tracking/Tracking.h`.
 
   > **Bit 4 is "VD or VFT", not VD alone** — DELPHI's own code says so
   > (`mammoth.car:13556`), though the content note predates the VFT and still
@@ -361,9 +576,16 @@ VD-only and ID+VD-without-z tracks).
   > "has VD hits" cut written against it silently widens.
 - `sDST_MAIN_Particles` (ReconstructedParticle) — charged and neutral
   particles. The 4-momentum and mass come from the SKELANA combined-momentum
-  vector (mass-hypothesis aware). `charge` = +1/−1 from the DELPHI charge code;
-  the "undefined" code maps to 0. Charged particles link to their
-  `sDST_TRAC_Tracks` entry.
+  vector (mass-hypothesis aware); for a track SKELANA refitted
+  (`sDST_QTRAC_Tracks_PerigeeRefitted` = 1) that is the refit, while the
+  `sDST_TRAC_Tracks` `AtIP` state is the original PA.TRAC fit. `charge` = +1/−1 from the DELPHI charge code,
+  0 for neutrals, NaN for a track whose charge code is "undefined" (3); the raw
+  code and SKELANA's VECP charge are in `sDST_MAIN_Particles_ChargeCode` and
+  `sDST_VECP_Particles_Charge`. Charged
+  particles link to their `sDST_TRAC_Tracks` entry. Momentum, energy and mass
+  are NaN for a charged PA without its own VECP row; check
+  `sDST_MAIN_Particles_VecpStatus`, and see there for SKELANA's recovered
+  neutrals, which are entries of their own.
 
 **Vertices**
 
@@ -383,15 +605,23 @@ VD-only and ID+VD-without-z tracks).
   not the set of tracks used by the vertex fit. In particular, do not use this
   relation for b-tag fit membership. AABTAG publishes its own vertex, and its
   `sDST_AABTAG_TrackTag` rows carry an attached-to-PV flag.
-- `sDST_BSP_BeamSpot` (Vertex, 1 entry) — the official beamspot: position with
+- `sDST_BSP_BeamSpot` (Vertex, 0 or 1 entry) — the official beamspot: position with
   a diagonal covariance built from the beam widths; `algorithmType = 2` marks
-  "beamspot bank, not a fit". (See also `delphi_bs_fit` in §3.)
+  "beamspot bank, not a fit". Position and covariance are NaN when
+  `sDST_EVT_BeamSpotErrorCode` is 2. (See also `delphi_bs_fit` in §3.)
 - `sDST_V0_V0Candidates` (Vertex) — the official DELPHI V0 vertices (K⁰s / Λ /
   γ-conversion candidates); `position` from the V0 fit, with the two daughter
   particles in the `particles` relation. (Covariance is left zero — the bank's
   weight matrix is in a non-standard basis.)
 - `sDST_PHC_PhotonConversions` (Vertex) — photon-conversion (γ→e⁺e⁻) vertices,
   e⁺/e⁻ in the `particles` relation.
+
+  > **A leg that SKELANA recovered as a neutral points at the recovered
+  > neutral.** SKELANA's V0 and conversion records refer to VECP rows, and
+  > such a leg's only row is the recovered neutral one, so the relation holds
+  > the `VecpStatus` 2 entry (charge 0, calorimeter 4-vector), not the track.
+  > The track is on its source: `particles[0]` of that entry, the `VecpStatus`
+  > 1 entry directly before it, whose `tracks` hold it.
 
 **Calorimeter showers**
 
@@ -489,13 +719,27 @@ VD-only and ID+VD-without-z tracks).
   > not recoverable: the routine that computes it needs VD pulse heights, which the
   > shortDST does not carry. From 1996 the per-hit VD signal-to-noise ratio is
   > available instead, in `eDep` on `sDST_TDVD_VDHits` / `_VDPoints`.
-- `sDST_MUID_MuonID` (algType 2) — `[0]` muon tag (MUCAL2: 1 very-loose …
-  4 tight, 5 HCAL), `[1]` global χ² of the very-loose refit, `[2]` hit pattern.
+- `sDST_MUID_MuonID` (algType 2) — `[0]` MUCAL2 tag (a bit mask, see below; from the PA header), `[1]` global χ² of the very-loose
+  refit, `[2]` hit pattern, `[3]` raw word 2 of the PA's MUID extra module.
+  A row exists when the tag is non-zero **or** the PA carries a MUID module,
+  so a tag of 0 with `[3]` finite means "module present, no tag passed". No
+  row: no tag and no module. `[1]`/`[2]` are NaN unless SKELANA filled them
+  (module present with bit 1 of word 2 set, `PSHMUO`); `[3]` is NaN without a
+  module. What the module's presence says about muon-chamber acceptance is
+  not established here; read word 2 against the DELPHI MUID documentation.
+
+  > **`[0]` is a bit mask, not a level**, with DELPHI's 1-based bit numbers:
+  > 1 very loose, 2 loose, 3 standard, 4 tight, 5 HCAL — test
+  > `value & (1 << (N-1))`. The four chamber tags nest; HCAL is independent and
+  > occurs alone, so `>= 2` also admits an HCAL-only tag with no chamber
+  > requirement. Standard is the loosest tag requiring a hit outside the iron.
+  > Named masks in `Pid/ParticleId.h`.
 - `sDST_ELID_ElectronID` (algType 3) — `[0]` electron tag (0 not run, 1 not-e,
   2 very-loose, 3 loose, 4 standard, 5 tight), `[1]` γ-conversion tag.
-- `sDST_PHOT_PhotonID` (algType 30) — HPC photon-ID scores: energy-weighted
-  shower depth, n clusters, first layer, n layers, max consecutive layers,
-  transverse fluctuation, longitudinal-fit value (up to 7 params).
+- `sDST_PHOT_PhotonID` (algType 30) — up to seven raw PHOT words starting
+  at +2: packed gamma/pi0 lengths, depth, packed cluster/layer counts,
+  transverse fluctuation, reserved word, then the start of the pi0 block.
+  These are not seven independent scores or a boolean photon ID.
 - `sDST_PHOT_Pi0ID` (algType 111) — π⁰→γγ HPCANA fit, 26 params (tensor-fit
   mass / rotation / eigenvalues, connected & expected maxima, two-Gaussian fit
   parameters, shower θ/φ, OD-link & stray-shower counts, fit χ², σφ/σθ).
@@ -572,8 +816,10 @@ VD-only and ID+VD-without-z tracks).
   > The stage digit is 0 on files written before PXDST 2.87.
   >
   > **Detectors measure different quantities, and what a module did not measure
-  > is `NaN` — never 0, which is a legal measured value.** `D0` and `Z0` are
-  > always `NaN`: a track element measures a point, not an impact parameter.
+  > is `NaN` — never 0, which is a legal measured value.** The reference point
+  > is on the fitted segment, so `D0` and `Z0` are 0 when the coordinate that
+  > defines them was measured and `NaN` otherwise (e.g. `Z0` on an
+  > inner-detector jet-chamber element, which does not measure z).
   > Typically the TPC gives direction and curvature, the inner detector
   > curvature but not the dip angle, and the outer detector, forward RICH and
   > straw tubes direction only. It varies element by element, so test for `NaN`
@@ -603,7 +849,8 @@ VD-only and ID+VD-without-z tracks).
   particle matched to a fullDST PA, `0` charged particle with no fullDST
   counterpart (post-DST V0 daughter, photon-conversion daughter, or hadronic
   secondary that exists only in the shortDST), `−1` neutral particle (no
-  perigee match applies).
+  perigee match applies; charge exactly 0 — a NaN, i.e. undefined, charge
+  is a track and starts at `0`).
 - `fDST_TRAC_Tracks` (Track) — the shortDST track cloned with its `AtIP` state,
   plus the extrapolation states the fullDST carries: one `AtFirstHit` at the
   first measured point, `AtCalorimeter` at a calorimeter face, and `AtOther`
@@ -622,8 +869,9 @@ VD-only and ID+VD-without-z tracks).
   (9 HPC / 26 EMF), `[1]` number of showers.
 - `fDST_TDID_DriftCalib` (ParticleID, algType 17) — `[0]` signed jet sector,
   `[1]` number of valid drift wires, `[2]` sum of drift times.
-- `fDST_EMCA_HPCClusters` (CalorimeterHit) — per-pad HPC: `energy` =
-  photo-electrons, `energyError` = σ_z, `type` = layer (1..10), `position` mm.
+- `fDST_EMCA_HPCClusters` (CalorimeterHit) — per-pad HPC: `energy` in GeV,
+  `type` = layer (1..10), `position` mm. `energyError` is `NaN`: PXHGET gives no
+  energy error. Its σ_z (the drift-time error on z) is not carried.
 - `fDST_EMCA_FEMCLayers` (CalorimeterHit) — per-layer FEMC: `energy` = layer
   energy, `type` = layer, `cellID` = n hits, `position` = shower centroid.
 - `fDST_HCAL_Towers` (CalorimeterHit) — per-tower HCAL: `energy` = tower
@@ -676,6 +924,10 @@ hemisphere 2, whole event), `ThrustAxis` and `ThrustValue`. The per-track
 quantities and AABTAG's primary vertex exist only for `AABTAG_*`; the stored
 bank has no per-track content. AABTAG's vertex is a separate collection and
 does not replace `sDST_PV_PrimaryVertex`.
+
+`AABTAG_*` also carries DELPHI's combined b-tag (DELPHI 97-094) and AABTAG's
+secondary vertices, which DELPHI computed but never stored. "Primary vertex"
+below always means `AABTAG_PrimaryVertex`, not `sDST_PV_PrimaryVertex`.
 
 > On simulation, AABTAG draws from the same random sequence as detector
 > smearing, so per-event values differ from a conversion made without it.
@@ -730,6 +982,23 @@ on output.
   VD hits Rφ and z, `[7]`/`[8]` VD layers Rφ and z, `[9]` used for the tag,
   `[10]` attached to the vertex. The hit and layer counts are signed: a
   negative value marks a rejected track, `abs()` is the count.
+  Slots `[11..21]` serve the combined tag:
+
+  | Slot | Content |
+  |---|---|
+  | 11 | jet: 1-based row of `AABTAG_CombinedTagRow`, 0 if none |
+  | 12 | thrust hemisphere (1, 2) |
+  | 13 | sign of the impact parameter (±1, always set) |
+  | 14 | distance along the jet axis to the track's closest approach (mm) |
+  | 15 | rapidity w.r.t. the jet |
+  | 16, 17 | track–jet distance and its error (mm) |
+  | 18 | secondary vertex using the track: `±row`, `+100` if in the fit, 0 if none |
+  | 19 | track quality: -98 no VD hits, -90 VD class, 10 in IP cut, -99 unset |
+  | 20 | jet after the secondary-vertex redefinition (as 11) |
+  | 21 | ≠ 0 if used for thrust and oblateness |
+
+  14, 16 and 17 are NaN together where AABTAG did not compute them; 13 is
+  still valid there.
 
   Impact parameters are on the track: each track AABTAG used carries a
   `TrackState` at `AtVertex`, with `referencePoint` at AABTAG's vertex, `D0`
@@ -755,6 +1024,43 @@ on output.
   `Truncated = 1`
   therefore means the capacity was reached and additional eligible tracks may
   have been clipped, not that clipping can be proved from the common alone.
+- `<source>_AABTAG_SecondaryVertices` (Vertex, `algorithmType = 5`) — every
+  secondary-vertex hypothesis; `particles` are its tracks. `chi2` is NaN and
+  `ndf` 0: DELPHI did not keep the fit χ².
+
+  | `parameters` | Content |
+  |---|---|
+  | 0 | ≥ 0 if accepted |
+  | 1, 2, 3 | tracks; tracks in the fit; rapidity tracks |
+  | 4 | jet: 1-based row of `AABTAG_CombinedTagRow` |
+  | 5 | 1 for a 3-D fit, 0 for Rφ only |
+  | 6 | combined track probability |
+  | 7 | displacement significance from the primary vertex (not a fit χ²) |
+  | 8 | NaN (never filled by DELPHI) |
+  | 9–12, 13–16 | momentum (px, py, pz, E; GeV), without and with rapidity tracks |
+  | 17, 18; 19–21 | θ, φ of the flight direction (rad); their covariance |
+  | 22, 23; 24–26 | D0, Z0 w.r.t. the primary vertex (mm, EDM4hep sign); covariance |
+  | 27… | track indices, then rapidity-track indices |
+
+- `<source>_AABTAG_CombinedTagRow` (ParticleID, `algorithmType = 6`) — one row
+  per AABTAG jet, in jet order; the jets themselves are not emitted. `type` is
+  the category (1 secondary vertex, 2 ≥ 2 significant tracks, 3 impact
+  parameters only, 4 as 3 without rapidity tracks, 0 untagged), `likelihood`
+  the jet tag X_jet.
+
+  | `parameters` | Content |
+  |---|---|
+  | 0–3 | jet axis (px, py, pz, E) |
+  | 4, 5, 6 | category, X_jet, thrust hemisphere |
+  | 7–12 | discriminating variables |
+  | 13–18, 19–24 | their uds/b and c/b likelihood ratios |
+  | 25–29 | combined ratios and the rapidity-track count |
+  | 30–33 | jet axis after the secondary-vertex redefinition |
+  | 34… | per rapidity track: index, rapidity, two ratios |
+
+- Frame parameters `CombinedTagEvent` (X_ev), `CombinedTagHemisphere` (largest
+  X_jet per hemisphere, NaN if none), `Oblateness`, and the counts
+  `NCombinedTagRows`, `NSecondaryVertexHypotheses`, `NSecondaryVertices`.
 
 `ImpactParRPhi` uses AABTAG's **own sign convention**, not the LCIO `D0` sign
 of the Track collections — the sign is the physics (the negative-IP side is
@@ -798,7 +1104,7 @@ is threaded through a per-event `EventContext`.
 
 | Unit | Role |
 |---|---|
-| `PhdstHarness` | PHDST init + event loop; `(run,event)` matching for pass 2; podio I/O |
+| `PhdstHarness` | PHDST init + event loop; `(run,fileSeq,event)` data matching (`(run,event)` for MC) for pass 2; podio I/O |
 | `CollectionWriter` | writer base class + `EventContext`; builds canonical collection names |
 | `pawalk` | PA-bank chain walk (`lphpa` / `iphreq` / `forEachPA`) |
 | `BankPrefix` | the `<source>_<BANK>_<ReadableName>` naming table |
@@ -821,12 +1127,16 @@ Helix::fromHelix(D0,phi,omega,Z0,tanLambda)
    -> .params() / .cov() / .momentum(B,q) / .toTrackState(location)
 ```
 
-with `omega = kOmega · q · B · (1/|p_T|)` (the transverse curvature), `kOmega =
-2.99792458e-4`. The TE bank momentum word is `1/|p_T|` or `1/|p|` per its descriptor,
-so `fromTrackElement` takes an `invPt` flag and divides by `sin(theta)` in the `1/|p|`
-case; the perigee path and `momentum()` treat `omega` as curvature too, so all are
-consistent. The covariance is a Jacobian push-forward (`J · C · Jᵀ`). The header is public
-so analysis code can convert track parameters (and recover momentum from
+with `omega` the transverse curvature carrying the sign of the charge, as EDM4hep
+requires. DELPHI signs `1/R` and `1/p` geometrically (positive is counter-clockwise
+seen from +z, opposite to the charge in its field), so the perigee path sets
+`omega = −invR/10` and `fromTrackElement` sets `omega = −kOmega · B · invP`
+(`kOmega = 2.99792458e-4`). The TE bank momentum word is `1/p_T` or `1/p` per its
+descriptor, so `fromTrackElement` takes an `invPt` flag and divides by `sin(theta)`
+in the `1/p` case. The muon/calorimeter extrapolation points of `PA.TRAX` store an
+unsigned `1/|p|`; the converter restores its sign from the track charge. The
+covariance is a Jacobian push-forward (`J · C · Jᵀ`). The header is public so
+analysis code can convert track parameters (and recover momentum from
 `omega` given B and charge) without running the converter. Raw bank *parsing*
 (`TeBank`, `HpcPadDecoder`) is separate and feeds the factories.
 
@@ -856,3 +1166,8 @@ B-tagging is the one place the converter also *recalculates* rather than only
 transcribing (§2.5): AABTAG is rerun at conversion time because the stored tag
 describes data and simulation differently. Both are emitted, and the
 provenance marks the rerun `Derived` and the stored tag `Transcribed`.
+
+Real-data event numbers can restart between cartridges. Use
+`(sDST_EVT_runNumber, sDST_EVT_fileSeq, sDST_EVT_eventNumber)` as the event
+identity, including when combining files. Deduplication and pass-2 matching
+use this full key for data; MC retains `(run,event)` matching.

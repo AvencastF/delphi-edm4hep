@@ -46,20 +46,12 @@ still override if needed.
 ./build/delphi_btag_check --source fDST  final.edm4hep.root data|mc
 ```
 
-## Tests
+## Output integrity
 
-`ctest --test-dir build` — CLI-contract checks, pure b-tag domain-boundary
-tests, and synthetic ROOT integration cases for clean/dirty `off`, wholly-NaN
-and partially-readable historical `bank`, and malformed recalc PV/track
-content. `alignment_audit` is a **no-op unless**
-`DELPHI_EDM4HEP_SAMPLE=<file.edm4hep.root>` points at a converted file. The
-two-prefix real-file integration similarly uses
-`DELPHI_EDM4HEP_TWOPASS_SAMPLE`. Single test:
-`ctest --test-dir build -R alignment_audit`.
-
-`delphi_edm4hep/tests/align_audit.py` encodes the README's "UserData array X
-is index-parallel to collection Y" contracts. Add a row whenever a new
-parallel array is emitted.
+`scripts/production/align_audit.py FILE.root` checks companion-array alignment
+and required links. The production wrapper runs it after conversion.
+Test suites and validation reports were archived outside the active repository
+at the owner's request on 2026-09-23; see `scripts/production/README.md`.
 
 ## Vendored headers, and the reference implementation
 
@@ -128,12 +120,97 @@ are therefore not safely concurrent in one directory.
 The harness dedups on `(run, evt)` in `on_user02`; without it every event is
 written three times.
 
-**MC vs data divergence is a recurring trap.** Some SKELANA track-impact
-commons (`QTRAC(38..40)`, emitted as `sDST_TRAC_d0PV/z0PV/d0BS`) can carry a
-`-999` sentinel, which is why `Vertex.cpp` *also* emits the geometric
-`sDST_PV_trackD0PV/trackZ0PV/trackImpactFlag`. Those two families use
-**opposite sign conventions** (DELPHI vs LCIO) — never mix them. Check for the
-sentinel before assuming a common is populated.
+**Sentinels are a recurring trap.** The SKELANA track-impact commons
+(`QTRAC(38..40)`, emitted as `sDST_QTRAC_Tracks_d0PV/z0PV/d0BS`) are filled in
+data and MC but carry a `-999` cm sentinel when there is no usable primary
+vertex; `Tracking.cpp` publishes it as NaN. `Vertex.cpp` *also* emits the
+geometric `sDST_PV_Tracks_d0PV/z0PV/ImpactFlag`. Those two families use
+**opposite sign conventions** (DELPHI vs LCIO) — never mix them. Check every
+common for its sentinel before assuming it is populated, and publish a value
+with no source as NaN (or an explicit status), never as 0.
+
+**Charged PAs without a charged VECP row.** With `IFLODR=1, IFLRVR=111`
+SKELANA removes the charged row of a track that fails selection but has
+enough calorimeter energy, and re-enters the same PA as a neutral row
+(`PSHCTRECCAL` → `PSHCHREC`, `LVECP` = the original LPA). `Tracking.cpp`
+emits the PA (track, NaN 4-vector) and the recovered neutral as two entries,
+recorded in `sDST_MAIN_Particles_VecpStatus`; `CalorimeterWriter` attaches
+the PA's showers to the neutral via `Output::calorimeterOwner`. A new writer
+keyed by PA must decide which of the two it describes. Writers keyed by VECP
+row (`vecp_to_particle`: V0 and conversion legs, truth links, STIC, π⁰) land
+on the neutral by construction; the track is reached through its
+`particles[0]`.
+
+**Truth vertices are DELSIM's, in cm.** `PSFLUJ` fills `PSCLUJ` `VP` with
+the PV-bank position of the particle's ST (cm, DELSIM frame) and leaves 0
+where the SH has no ST. `TruthGenWriter` converts to mm and publishes, for
+entries without an ST, DELSIM's own placement (the nearest ST ancestor's decay
+vertex, or the primary), recording which in `_VertexStatus` and
+`_EndpointStatus`. The `PSCLUJ` header's "mm" is the LUJETS convention and
+does not apply.
+
+**Undefined charge code.** PA.MAIN charge code 3 is published as `charge`
+NaN. The raw code (`sDST_MAIN_Particles_ChargeCode`) and SKELANA's VECP(7)
+(`sDST_VECP_Particles_Charge`, NaN without an own row; `PSHVEC` writes 999
+for such a code) are published beside it, so the converter makes no choice
+the analysis cannot undo.
+
+**SKELANA's track refit.** `PSHCTRECPBS` refits a track with the primary
+vertex constraint (VD-only with z, FCA+FCB-only, and excessive-momentum
+tracks with `IFLVDR = IFLFCT = 1`, `IFLRVR = 111`) and, when it keeps the
+refit, overwrites `QTRAC(4..23)`, `QTRAC(28)`, `QTRAC(38..41)`, the VECP 4-vector and
+`VECP(7)`; the PA banks are untouched. So `sDST_TRAC_Tracks` (from PA.TRAC)
+and `sDST_MAIN_Particles` (from VECP) can describe different fits of the
+same track. `QTRAC(4..23)` are published raw as `sDST_QTRAC_Tracks_Perigee*`
+with `sDST_QTRAC_Tracks_PerigeeRefitted` (words ≠ PA.TRAC), and the PA.MAIN
+words SKELANA reads beside them (`IQ(LPA+3)`, mass code, energy error) as
+`sDST_MAIN_Particles_IdentificationWord`, `_MassCode`, `_EnergyError`.
+`QTRAC(28)` and `QTRAC(41)` are `sDST_QTRAC_Tracks_FitQuality` and
+`_EnergyError`; for a refitted track `QTRAC(28)` is `CONFPV`'s χ²
+probability, not a χ² (`mammoth.car`, `CONFPV`: `PCHI = PROB(CHISQ, NDEG)`).
+New PA or PSC words follow the same rule: raw, in the companion array of the
+collection they describe, NaN where there is no source.
+
+**SKELANA's selection word.** `LVSELE` (common `/TRKINF/`, keep `TRACKNTP`
+in `stdcdes.car`; bound in `skelana/trackntp.hpp`) is indexed by VECP row
+like `LVLOCK`, which receives its bits 1 and 32 at the end of `PSHORTTRK`.
+Entries above `LVWORK = 2*MTRACK` (keep `PSCVECJJ`) are SKELANA's work
+area for recovered tracks. `sDST_VECP_Particles_SelectionWord` is the row's
+word, raw, except for recovered neutrals (below). Two source facts matter
+when reading it:
+- `PSHCTRECCAL` stores the recovered track's *neutral* cut bits (`INTFAIL`)
+  in bits 2–11 of its work word, contrary to the `PSHORTSEL` header; the
+  charged failure reason of a recovered track is not kept.
+- **SKELANA ordering bug, corrected in the converter.** `PSHCTRECCAL`
+  (`INREC = INREC+1`, `LVECP(LVWORK+INREC) = LVECP(I)`, then `MVBITS`/`SBIT1`
+  into `LVSELE(LVWORK+INREC)` and bit 32 of `LVLOCK(LVWORK+INREC)`) fills one
+  work slot per recovery, in the charged pass, so in PV→PA order. With
+  `IFLODR = 1`, `PSHORTTRK` re-enters the recovered tracks after the neutral
+  pass (`DO WHILE (LVECP(LVWORK+I).NE.0)`: `NVECP = NVECP+1`,
+  `PSHCHREC(LVECP(LVWORK+I))`), so slot k becomes VECP row `NVECP−INREC+k`.
+  By then `INREC` counts every recovery, and `PSHCHREC`'s
+  `LVSELE(I) = LVSELE(LVWORK+INREC)` / `LVLOCK(I) = LVLOCK(LVWORK+INREC)`
+  gives each of them the *last* recovery's word and `LVLOCK`. With
+  `IFLODR = 0` the copy happens right after each recovery and is correct.
+  (Lines in `artifacts/historical-hpc-20261006/skelana.car`: `PSHCTRECCAL`
+  8009–8022, re-entry loop 2166–2179, `PSHCHREC` 8367–8368; the installed
+  `dstana/161018` has the same code five lines earlier.) `Tracking.cpp`
+  publishes for a recovered neutral in VECP row `i` the slot
+  `LVWORK + i − (NVECP−INREC)` instead, and as `SelectionFlag` that slot's
+  `LVLOCK` plus the word's bits 1 and 32 (what the final `PSHORTTRK` loop
+  adds), so `SelectionFlag = SelectionWord & (bit 1 | bit 32)` holds for
+  every row. It first checks that the recovered rows (`VECP(7) = 0`, `LVECP`
+  a charged PA) are exactly rows `NVECP−INREC+1 … NVECP`; otherwise that
+  event's recovered neutrals get −1 in both arrays, with a warning. With one
+  recovered neutral the slot is `LVWORK+INREC` and nothing changes. The
+  mapping was verified event by event on 19 test files (2026-11-12): rows at
+  the tail in slot order, PAs in walk order, and the slot word reproducing
+  the row's energy (its calorimeter fail bits) and its vertex lock (bit 32,
+  `PSVECWANT`).
+The per-track failure words `ICTFAIL` (`/CHGEDTRK/`) and `INTFAIL`
+(`/NEUTRK/`) are scalars overwritten for every track, so after the event they
+describe only the last one; they are not published. `INREC` (`/RECOVER/`,
+bound in `skelana/trackntp.hpp`) is read only for the slot mapping.
 
 The PSCVTX primary slot has its own per-event geometry sentinel. `Vertex.cpp`
 falls back to the raw ZEBRA chain (`LQ(LDTOP-1)`) whenever that slot is
@@ -175,6 +252,29 @@ stored bank is read back beside it, so both tags are always emitted (see
   functions.
 - `PSFBTG` pre-fills the PSCBTG probabilities with `2.0`, so **2.0 means "not
   computed"**, not a probability.
+- **AABTAG finds secondary vertices on every event but never stores them.**
+  - `AABTGS → AASIGN → AAFSEC` searches per jet: pair seeds with χ² < 4,
+    grown with Δχ² < 5, L/σ > 4, L < 2.5 cm, V0 daughters removed
+    (`AAK0LS`). The result lives only in the `AASCND` common; `AASIGN` uses
+    it to re-sign impact parameters.
+  - The combined tag (DELPHI 97-094: `AACMBT` per jet, `AACMZ0` per event) is
+    a separate entry that `PSFBTG` never calls. `BtagWriter` calls both after
+    `PSFBTG`, in BSAURUS's `PXBTAG('RUN')` order. Output layouts:
+    `delphi_edm4hep/README.md` §2.5.
+- **`AACMBT` consumes random numbers on simulation.** `AALINT` drops leptons
+  at random to emulate ID inefficiency (`nrun < 0`), from the same CERNLIB
+  stream as AABTAG's MC IP smearing (`AAPS9x`); unguarded, the next event's
+  lifetime tag would change. `BtagWriter` saves and restores the stream with
+  `RDMOUT`/`RDMIN`, so the combined tag leaves all other output unchanged.
+- **Some AABTAG words are not what their headers suggest:**
+
+  | Word | Header / expectation | Contents | Converter |
+  |---|---|---|---|
+  | `PHIV` | "sign of impact parameter" | signed distance along the jet axis from the PV to the track's closest approach, cm (`AASGNT → AADCAJ → AADIST → POINTF`) | sign and distance (mm) in separate slots |
+  | `IST` | `AAK0LS` V0 flags (99, 200/300/400) | when read, `AASTRK`/`AASLCT`/`AAIMPC` quality code: -99 initial, -98 no VD hits, -90 VD quality class, 10 inside IP cut; the V0 codes remain possible | as is |
+  | `DISTJ`, `ERRTJ` | track–jet distance and error | placeholder `0, 100 cm` (no VD z-hits or bad PV z-covariance, `AASGNT`) or `0, √200 cm` (null jet momentum, `AADCAJ`) | NaN on placeholders |
+  | `CHI2SV` | a vertex χ² | significance of the SV displacement from the PV; the fit χ² is dropped (`chi2sv(nhypo) = chi2vs` commented out) | as is; vertex `chi2` = NaN |
+  | `CSEC` | — | never filled | NaN |
 
 ### Known divergences from the reference sequence
 

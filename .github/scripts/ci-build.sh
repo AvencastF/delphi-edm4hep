@@ -1,5 +1,5 @@
 #!/bin/bash
-# CI build + test recipe. Runs inside a bare AlmaLinux 9 container with
+# CI build recipe. Runs inside a bare AlmaLinux 9 container with
 # /cvmfs bind-mounted and the repo at /repo (see .github/workflows/).
 #
 #   ci-build.sh [channel]
@@ -28,13 +28,14 @@ set --
 # OS bits the toolchains expect from the base system:
 #   glibc-devel                 dev files for the compiler
 #   zlib-devel libxcrypt-devel  -lz / -lcrypt for the DELPHI Fortran link line
-#   lz4-devel                   Arrow, pulled in by podio, resolves lz4 from
-#                               the system; the LCG view does not carry it
+#   lz4-devel libzstd-devel     Arrow, pulled in by podio, resolves lz4 and
+#                               zstd from the system; the LCG view carries
+#                               neither
 #   which make                  the LCG view resolves CC/CXX/FC through `which`
 #                               and ships no make
 # Everything else (gcc, cmake, ROOT, ...) comes from cvmfs.
 dnf install -y -q --setopt=install_weak_deps=False \
-  glibc-devel zlib-devel libxcrypt-devel lz4-devel which make
+  glibc-devel zlib-devel libxcrypt-devel lz4-devel libzstd-devel which make
 
 # DELPHI first, then key4hep (same order as the README). The DELPHI profile
 # prints harmless 'gcc: command not found' probe warnings in a bare container.
@@ -89,7 +90,6 @@ echo "${KEY4HEP_RELEASE}" > /repo/.key4hep-resolved
 
 cmake -S /repo/delphi_edm4hep -B /repo/build
 cmake --build /repo/build -j"$(nproc)"
-ctest --test-dir /repo/build --output-on-failure
 
 # This script runs as root inside the container with the workspace bind-mounted,
 # so the build output would be root-owned on the host. Hand it back to the owner

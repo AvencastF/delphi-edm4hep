@@ -63,7 +63,8 @@ are flag 9 (unknown) in every row, so any requirement on them selects nothing.
 
     $ runquality.py --year 94 --require VD=1 ID=6 TPC=7 OD=6 MUB=5
 
-    selected 4121 of 5177  (79.6%)
+    kept 4008 of 4121 with a luminosity record
+    selected 4008 of 5177  (77.4%)
     luminosity 39.46 pb-1 over 4008 of them, from 46.30 pb-1 available
     rejected by: MUB_D 629, MUB_B 362, ID_TRIG 242, ID_JET 206, OD_B 130, ...
 
@@ -82,9 +83,11 @@ Measured from small-angle Bhabhas: the SAT through 1993, the STIC from 1994.
 LEP2 years are split by energy point (`_130`, `_183` GeV) and running period
 (`_P1`, `_P2`, `_Z0`), and 1993 carries both SAT and LUMI families. Those are
 different physics programmes and must not be summed together, so such years
-require `--era`, which also restricts the runs to that era. Years with a single
-set are left alone: a measurement that needs no luminosity should not lose runs
-that merely lack a record.
+require `--era`, which also restricts the runs to that era.
+
+Some runs have no luminosity record. By default these runs are dropped;
+`--quality-only` selects by detector quality alone. Years without a luminosity
+file (1990, 1991, 1995P3) need `--quality-only`.
 
 Each set has several dated recalibrations, and the newest is used unless
 `--lumi-version` names one. The 1994 sets differ by 0.03%:
@@ -102,33 +105,16 @@ many rows: adding those in quadrature understates it, adding them linearly
 overstates it. Only the delivered luminosity is reported.
 
 The two records do not cover the same runs. In 1994, 274 (run, fileSeq) have
-quality but no luminosity, and 22 have luminosity but no quality. Selected keys
-with no luminosity record are counted and reported rather than dropped
-silently.
+quality but no luminosity, and 22 have luminosity but no quality. By default
+selected keys without a luminosity record are dropped, and the count is
+printed.
 
-## Checked against SKELANA
+## Historical cross-check
 
-`runquality.py` reimplements in Python what PSRUNQ does in Fortran, so it is
-checked against it. `psrunq_probe.cpp` sets an acceptance window, calls PSRUNQ
-and dumps the runs it accepts; `crosscheck.py` expands those and requires an
-exact match.
-
-    $ ./crosscheck.py
-    reference psrunq_iflrnq.txt: 209 ranges, window MVX_A>=1 MVX_C>=1 TPC_0>=7 TPC_1>=7
-    rows 44545   SKELANA accepts 36424   runquality.py accepts 36424
-    exact match
-
-`psrunq_iflrnq.txt` holds SKELANA's own window. The rows span 1990 to 2000, so
-all three row formats and the segment-code table are covered. Other windows are
-worth checking whenever the selection changes -- in particular a requirement on
-detectors 32-38, which takes a different path because the earlier files do not
-carry them -- and the probe generates them:
-
-    psrunq_probe TAG_40=7 > other.txt && ./crosscheck.py other.txt
-
-The RUNQUALI files are fixed historical data, so a reference needs regenerating
-only if its window changes; building the probe is described at the top of
-`psrunq_probe.cpp`.
+The historical PSRUNQ comparison reported an exact match for the IFLRNQ window
+across 1990–2000. The probe, reference and cross-check script are retained in the
+external 2026-09-23 cleanup archive. This historical result does not validate a
+new analysis-specific detector window.
 
 ## Data files
 
